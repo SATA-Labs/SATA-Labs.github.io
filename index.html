@@ -7,7 +7,7 @@
 <style>
   :root { color-scheme: dark; }
   html,body { margin:0; height:100%; background:#000; overflow:hidden; }
-  canvas { display:block; width:100vw; height:100vh; touch-action:none; }
+  canvas { display:block; width:100vw; height:100vh; touch-action:none; pointer-events:none; }
 
   /* Bottom drawer */
   #ui {
@@ -69,7 +69,7 @@
   <!-- Motion/feel -->
   <div class="g"><label>Glitch (jitter)</label><input id="glitch" type="range" min="0" max="1.5" step="0.01" value="0.65"><span class="midi-badge" hidden></span></div>
   <div class="g"><label>Teleport</label><input id="tele" type="range" min="0" max="0.05" step="0.001" value="0.006"><span class="midi-badge" hidden></span></div>
-  <div class="g"><label>Warp (time)</label><input id="warp" type="range" min="0.1" max="3" step="0.01" value="1.0"><span class="midi-badge" hidden></span></div>
+  <div class="g"><label>Warp (time)</label><input id="warp" type="range" min="0.1" max="3" step="0.01" value="0.1"><span class="midi-badge" hidden></span></div>
 
   <!-- Trails/feedback -->
   <div class="g"><label>Trail (persistence)</label><input id="trail" type="range" min="0" max="0.95" step="0.01" value="0.6"><span class="midi-badge" hidden></span></div>
@@ -343,19 +343,10 @@
       setSliderValue(UI.thick, v);
     })();
 
-    // 4) Warp (time) — prefer 0 → default, biased near default
+    // 4) Warp (time) — keep near minimum, only 0–5% of range
     (function(){
-      const min = +UI.warp.min, max = +UI.warp.max, def = +UI.warp.value; // def=1.0
-      let v;
-      if (Math.random() < 0.8){
-        // within [min, def], bias toward def
-        const u = skewUp(Math.random(), 2.5);
-        v = min + u * (def - min);
-      } else {
-        // within (def, max], bias back toward def
-        const u = skewDown(Math.random(), 2.2);
-        v = def + u * (max - def);
-      }
+      const min = +UI.warp.min, max = +UI.warp.max;
+      const v = min + Math.random() * (max - min) * 0.05;
       setSliderValue(UI.warp, v);
     })();
 
@@ -430,86 +421,108 @@
     return (a >>> 0) / 4294967295;
   }
 
-  // ---------- Optimized edge drawing (sampling + no sqrt in hot loop) ----------
-  function drawEdgesFast(linkR, thick, psyON, psyInf, psySym, psyFreq, psyLayers, tField, now, edgePhaseQ){
-    const reach0 = linkR * 0.6, reach1 = linkR;
-    const reach02 = reach0*reach0, reach12 = reach1*reach1;
+  // ---------- Field value cache (computed once per frame) ----------
+  const FIELD_GRID_SIZE = 32;
+  let fieldCacheArr = null;
+  function buildFieldCache(tF,sym,freq,layers){
+    const gw=FIELD_GRID_SIZE, gh=FIELD_GRID_SIZE;
+    if (!fieldCacheArr||fieldCacheArr.length!==gw*gh) fieldCacheArr=new Float32Array(gw*gh);
+    const sx=W/gw, sy=H/gh;
+    for (let gy=0;gy<gh;gy++)
+      for (let gx=0;gx<gw;gx++)
+        fieldCacheArr[gy*gw+gx]=fieldValue(gx*sx+sx*0.5,gy*sy+sy*0.5,tF,sym,freq,layers);
+  }
+  function sampleField(x,y){
+    const gw=FIELD_GRID_SIZE,gh=FIELD_GRID_SIZE,sx=W/gw,sy=H/gh;
+    const gx=clamp(x/sx-0.5,0,gw-2),gy=clamp(y/sy-0.5,0,gh-2);
+    const ix=gx|0,iy=gy|0,fx=gx-ix,fy=gy-iy,i=iy*gw+ix;
+    return fieldCacheArr[i]*(1-fx)*(1-fy)+fieldCacheArr[i+1]*fx*(1-fy)
+          +fieldCacheArr[i+gw]*(1-fx)*fy+fieldCacheArr[i+gw+1]*fx*fy;
+  }
+  function fieldForceCached(x,y){
+    const e=2,f0=sampleField(x,y),fx=sampleField(x+e,y),fy=sampleField(x,y+e);
+    let gx=(fx-f0)/e,gy=(fy-f0)/e;
+    const g=Math.hypot(gx,gy)+1e-6; gx/=g; gy/=g;
+    return {fx:gx-gy*0.6, fy:gy+gx*0.6, fval:f0};
+  }
 
-    // Build grid
+  // ---------- Optimized edge drawing (batched strokes + cached field) ----------
+  const HUE_BINS = 24, ALPHA_BINS = 3, TOTAL_BINS = HUE_BINS*ALPHA_BINS;
+  const _edgeBuckets = new Array(TOTAL_BINS);
+  for (let b=0;b<TOTAL_BINS;b++) _edgeBuckets[b]=[];
+  const _alphaLUT = [0.18, 0.30, 0.42];
+
+  function drawEdgesFast(linkR, thick, psyON, psyInf, psySym, psyFreq, psyLayers, tField, now, edgePhaseQ){
+    const reach1 = linkR, reach12 = reach1*reach1;
+
+    // Build spatial grid
     const cell = Math.max(12, linkR|0);
     ensureGrid(cell);
     for (let i=0;i<nodes.length;i++){
-      const n = nodes[i];
-      const idx = binIndex(n.x, n.y);
-      next[i] = heads[idx];
-      heads[idx] = i;
+      const n = nodes[i]; const idx = binIndex(n.x, n.y);
+      next[i] = heads[idx]; heads[idx] = i;
     }
 
-    // Sampling probability to meet Edge Budget
+    // Sampling probability
     const N = nodes.length;
     const density = N / (W*H + 1e-6);
     const k_est = Math.PI * reach12 * density;
     const targetK = +UI.edgeBudget.value;
     const baseP = clamp(targetK / (k_est + 1e-6), 0.0, 1.0);
+    const usePsy = psyON && psyInf > 0;
 
-    ctx.lineCap = 'round';
+    // Reset buckets
+    for (let b=0;b<TOTAL_BINS;b++) _edgeBuckets[b].length=0;
 
+    // Collect edges into hue × alpha buckets
     for (let i=0;i<N;i++){
       const a = nodes[i];
       const acx = (a.x / cell) | 0, acy = (a.y / cell) | 0;
-
-      for (let ny=acy-1; ny<=acy+1; ny++){
-        if (ny<0 || ny>=gridRows) continue;
-        for (let nx=acx-1; nx<=acx+1; nx++){
-          if (nx<0 || nx>=gridCols) continue;
-          for (let j = heads[ny*gridCols + nx]; j !== -1; j = next[j]){
-            if (j <= i) continue;
-
+      for (let ny=acy-1;ny<=acy+1;ny++){
+        if (ny<0||ny>=gridRows) continue;
+        for (let nx=acx-1;nx<=acx+1;nx++){
+          if (nx<0||nx>=gridCols) continue;
+          for (let j=heads[ny*gridCols+nx];j!==-1;j=next[j]){
+            if (j<=i) continue;
             const b = nodes[j];
-            const dx = a.x - b.x, dy = a.y - b.y;
-            const d2 = dx*dx + dy*dy;
-            if (d2 >= reach12) continue;
-
-            const fade1 = 1 - (d2 / reach12); if (fade1 <= 0) continue;
-            const p = baseP * (0.35 + 0.65 * fade1);
-            if (Math.random() > p) continue;
+            const dx=a.x-b.x, dy=a.y-b.y, d2=dx*dx+dy*dy;
+            if (d2>=reach12) continue;
+            const fade1 = 1-(d2/reach12); if (fade1<=0) continue;
+            if (Math.random() > baseP*(0.35+0.65*fade1)) continue;
 
             const ehue = (edgeBase + edgePhaseQ + pairHash(i,j)*360) % 360;
-
-            let mx = (a.x+b.x)*0.5, my = (a.y+b.y)*0.5;
-            let jx1 = rndN(6 + 22*fade1), jy1 = rndN(6 + 22*fade1);
-
-            // THIN PASS
-            if (d2 < reach02){
-              const fade0 = 1 - (d2 / reach02);
-              const a0 = clamp(0.06 + 0.25*fade0, 0, 0.55);
-              ctx.lineWidth = thick * 0.5;
-              ctx.strokeStyle = `hsla(${ehue},95%,55%,${a0})`;
-              ctx.beginPath();
-              ctx.moveTo(a.x, a.y);
-              ctx.lineTo(mx + jx1, my + jy1);
-              ctx.lineTo(b.x, b.y);
-              ctx.stroke();
+            let mx=(a.x+b.x)*0.5, my=(a.y+b.y)*0.5;
+            let jx=rndN(6+22*fade1), jy=rndN(6+22*fade1);
+            if (usePsy){
+              const Fm=sampleField(mx,my);
+              const w=Math.sin(Fm*1.5+now*0.001)*8;
+              jx+=w; jy-=w;
             }
-
-            // THICK PASS + field warp
-            let jx = jx1, jy = jy1;
-            if (psyON && psyInf>0){
-              const Fm = fieldValue(mx,my,tField,psySym,psyFreq,psyLayers);
-              const w = Math.sin(Fm*1.5+now*0.001)*8;
-              jx += w; jy -= w;
-            }
-            const a1 = clamp(0.12 + 0.35*fade1, 0, 0.55);
-            ctx.lineWidth = thick;
-            ctx.strokeStyle = `hsla(${ehue},95%,55%,${a1})`;
-            ctx.beginPath();
-            ctx.moveTo(a.x, a.y);
-            ctx.lineTo(mx + jx, my + jy);
-            ctx.lineTo(b.x, b.y);
-            ctx.stroke();
+            const alpha = clamp(0.12+0.35*fade1, 0, 0.55);
+            const hi = ((ehue*HUE_BINS/360)|0) % HUE_BINS;
+            const ai = Math.min(ALPHA_BINS-1, (alpha/0.55*ALPHA_BINS)|0);
+            const arr = _edgeBuckets[hi*ALPHA_BINS+ai];
+            arr.push(a.x, a.y, mx+jx, my+jy, b.x, b.y);
           }
         }
       }
+    }
+
+    // Draw batched — one stroke() per bucket instead of per edge
+    ctx.lineCap = 'round';
+    ctx.lineWidth = thick;
+    for (let bi=0;bi<TOTAL_BINS;bi++){
+      const arr = _edgeBuckets[bi]; if (arr.length===0) continue;
+      const hi = (bi/ALPHA_BINS)|0, ai = bi%ALPHA_BINS;
+      const hue = ((hi+0.5)*360/HUE_BINS)|0;
+      ctx.strokeStyle = `hsla(${hue},95%,55%,${_alphaLUT[ai]})`;
+      ctx.beginPath();
+      for (let e=0;e<arr.length;e+=6){
+        ctx.moveTo(arr[e],arr[e+1]);
+        ctx.lineTo(arr[e+2],arr[e+3]);
+        ctx.lineTo(arr[e+4],arr[e+5]);
+      }
+      ctx.stroke();
     }
   }
 
@@ -565,6 +578,9 @@
       const psyFlow = +UI.psyFlow.value;
       const tField = now*0.001 * psyFlow;
 
+      // Build field cache once per frame
+      if (psyON && psyInf>0) buildFieldCache(tField, psySym, psyFreq, psyLayers);
+
       // Sim params
       const jitter = +UI.glitch.value;
       const teleP  = +UI.tele.value;
@@ -580,7 +596,7 @@
         if (Math.random() < teleP * dt) { n.x = rnd(W); n.y = rnd(H); }
 
         if (psyON && psyInf>0){
-          const F = fieldForce(n.x, n.y, tField, psySym, psyFreq, psyLayers);
+          const F = fieldForceCached(n.x, n.y);
           n.vx += F.fx * psyInf * dt * 60;
           n.vy += F.fy * psyInf * dt * 60;
           n.r = 2.0 + 1.2 * Math.abs(Math.sin(F.fval*0.8));
